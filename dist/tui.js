@@ -250,14 +250,18 @@ var tui_default = Plugin.define({
       const current = sessionID();
       if (current !== void 0) void refreshStatus(current);
     })];
-    const toggle = async (target) => {
+    const toggle = async (target, scope = "session") => {
       const current = sessionID();
       try {
-        const result = asResult(await rpc.toggle({
+        const input = scope === "default" ? {
+          enabled: target
+        } : {
           enabled: target,
           sessionID: current
-        }));
+        };
+        const result = asResult(await rpc.toggle(input));
         if (result === void 0) return;
+        if (scope === "default" && current !== void 0) await refreshStatus();
         await refreshStatus(current);
       } catch {
       }
@@ -284,6 +288,10 @@ var tui_default = Plugin.define({
           return void toggle(true);
         case "off":
           return void toggle(false);
+        case "newoff":
+          return void toggle(false, "default");
+        case "newon":
+          return void toggle(true, "default");
         case "status":
           return;
         case "log":
@@ -366,7 +374,7 @@ var tui_default = Plugin.define({
           })();
         }
         const s = statusFor(input.sessionID);
-        const enabled = s?.enabled ?? true;
+        const enabled = s?.enabled ?? statusFor(void 0)?.enabled ?? true;
         return (() => {
           var _el$3 = _$createElement("box"), _el$4 = _$createElement("text");
           _$insertNode(_el$3, _el$4);

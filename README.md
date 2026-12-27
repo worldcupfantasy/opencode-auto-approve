@@ -62,7 +62,8 @@ Run `/auto-approve` (aliases: `/aa`, `/approval`):
 | Command | Action |
 | --- | --- |
 | `/auto-approve` | Toggle the classifier on or off |
-| `/auto-approve on` / `off` | Set it explicitly |
+| `/auto-approve on` / `off` | Set it explicitly for the current session |
+| `/aa newoff` / `/aa newon` | Set the global default for new projects to off or on. Existing sessions that inherit the default also follow the change. Explicit project and session settings take precedence. |
 | `/auto-approve status` | Show models, cascade, escalation limits, and timeout |
 | `/auto-approve model <providerID>/<modelID>` | Set the stage-1 model |
 | `/auto-approve model2 <providerID>/<modelID>` | Set the stage-2 model |
@@ -106,7 +107,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Master switch. `false` makes the plugin a no-op. |
+| `enabled` | `true` | Default classifier state. When off, OpenCode's permission rules apply without additional review. |
 | `judge` | the configured default model | Stage-1 filter judge. Fast and cheap; it only needs recall. |
 | `judge2` | same as `judge` | Stage-2 judge for flagged calls. A capable model pays off here. |
 | `twoStage` | `true` | Careful second pass before blocking. |

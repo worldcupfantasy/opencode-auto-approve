@@ -120,11 +120,13 @@ export default Plugin.define({
       }),
     ]
 
-    const toggle = async (target?: boolean): Promise<void> => {
+    const toggle = async (target?: boolean, scope: "session" | "default" = "session"): Promise<void> => {
       const current = sessionID()
       try {
-        const result = asResult<{ enabled: boolean }>(await rpc.toggle({ enabled: target, sessionID: current }))
+        const input = scope === "default" ? { enabled: target } : { enabled: target, sessionID: current }
+        const result = asResult<{ enabled: boolean }>(await rpc.toggle(input))
         if (result === undefined) return
+        if (scope === "default" && current !== undefined) await refreshStatus()
         await refreshStatus(current)
       } catch {
         // The badge reflects the current state after the next refresh; no popup.
@@ -152,6 +154,10 @@ export default Plugin.define({
           return void toggle(true)
         case "off":
           return void toggle(false)
+        case "newoff":
+          return void toggle(false, "default")
+        case "newon":
+          return void toggle(true, "default")
         case "status":
           // The badge and sidebar already show the current state; nothing to pop up.
           return
@@ -238,7 +244,7 @@ export default Plugin.define({
           )
         }
         const s = statusFor(input.sessionID)
-        const enabled = s?.enabled ?? true
+        const enabled = s?.enabled ?? statusFor(undefined)?.enabled ?? true
         return (
           <box onMouseDown={() => void toggle()}>
             <text fg={enabled ? c.success : c.default}>{`${enabled ? "[✓]" : "[ ]"} auto-approve`}</text>
