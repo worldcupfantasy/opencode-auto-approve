@@ -153,23 +153,27 @@ export default Plugin.define({
       if (sandboxPending) return
       const current = sessionID()
       const toast = (message: string, error = false) => context.ui.toast.show({ title: "Sandbox", message, variant: error ? "error" : "info", duration: 7000 })
-      if (!current) return toast("请先打开会话", true)
+      const location = context.location ?? context.data.location.default()
+      const stillHere = () => current === sessionID() && (current !== undefined ||
+        (context.ui.router.current().type === "home" && (context.location ?? context.data.location.default())?.directory === location?.directory))
       if (!["", "status", "on", "off"].includes(arg)) return toast("/aa sandbox [on|off|status]", true)
       type Reply = { enabled: boolean; details: string; confirmation: string }
       sandboxPending = true
       try {
-        const state = asResult<Reply>(await rpc.sandbox({ sessionID: current }))
-        if (current !== sessionID()) return
+        const state = asResult<Reply>(await rpc.sandbox(current ? { sessionID: current } : { directory: location?.directory }))
+        if (!stillHere()) return
         if (!state) throw new Error("沙箱状态不可用")
         const enabled = arg === "" ? !state.enabled : arg === "on"
         if (arg === "status" || state.enabled === enabled) return toast(`${state.enabled ? "ON" : "OFF"} · ${state.details}`)
-        const ok = await context.ui.dialog.confirm({ title: enabled ? "开启工具沙箱？" : "关闭工具沙箱？",
+        const ok = await context.ui.dialog.confirm({ title: !current ? "新建会话并开启沙箱？" : enabled ? "开启工具沙箱？" : "关闭工具沙箱？",
           message: enabled ? `${state.details}\n项目可读写，网络共享，HOME=/tmp。第三方工具、MCP、Code Mode 和子代理将被拦截。宿主插件仍运行。请先结束后台任务。` : "后续工具将恢复宿主机执行。清理临时 HOME，保留项目和交换目录。" })
-        if (!ok || current !== sessionID()) return
-        const result = asResult<Reply>(await rpc.sandbox({ sessionID: current, enabled, confirmation: state.confirmation }))
+        if (!ok || !stillHere()) return
+        const target = current ?? (await context.client.session.create({ location })).id
+        const result = asResult<Reply>(await rpc.sandbox({ sessionID: target, enabled, confirmation: state.confirmation }))
         if (!result) throw new Error("切换失败，请检查依赖及运行中的任务")
+        if (!current && result.enabled && stillHere()) context.ui.router.navigate({ type: "session", sessionID: target })
         toast(result.details, result.enabled !== enabled)
-        await refreshStatus(current)
+        await refreshStatus(target)
       } catch (error) { toast(String(error), true) }
       finally { sandboxPending = false }
     }
@@ -265,7 +269,8 @@ export default Plugin.define({
         }
         const c = colors()
         const f = flash()
-        if (f !== undefined) {
+        const home = input.sessionID === undefined
+        if (!home && f !== undefined && f.sessionID === input.sessionID) {
           const allowed = f.verdict === "allow"
           return (
             <box onMouseDown={() => void toggle()}>
@@ -277,10 +282,22 @@ export default Plugin.define({
         }
         const s = statusFor(input.sessionID)
         const enabled = s?.enabled ?? statusFor(undefined)?.enabled ?? true
+        const compact = home && context.renderer.width < 90
+        const approvalLabel = compact ? "aa" : "auto"
+        const sandboxLabel = compact ? "box" : "sandbox"
         return (
-          <box flexDirection="row">
-            <box onMouseDown={() => void toggle()}><text fg={enabled ? c.success : c.default}>{`${enabled ? "[✓]" : "[ ]"} auto-approve`}</text></box>
-            <box onMouseUp={(event) => {
+          <box flexDirection="row" flexShrink={0} gap={home ? 2 : 1}>
+            <box flexDirection="row" onMouseDown={() => void toggle()}>
+              {home ? (
+                <text fg={s === undefined ? c.subdued : enabled ? c.success : c.subdued}>
+                  {s === undefined ? "· " : enabled ? "● " : "○ "}
+                </text>
+              ) : null}
+              <text fg={home ? c.default : enabled ? c.success : c.default}>
+                {home ? approvalLabel : `${enabled ? "[✓]" : "[ ]"} auto-approve`}
+              </text>
+            </box>
+            <box flexDirection="row" onMouseUp={(event) => {
               if (event.button !== 0 || sandboxPending) return
               event.stopPropagation()
               // Finish dispatching the release before mounting the dismissible overlay.
@@ -288,7 +305,12 @@ export default Plugin.define({
               setTimeout(() => {
                 if (current === sessionID()) void sandbox()
               }, 0)
-            }}><text fg={s?.sandbox ? c.success : c.subdued}>{`  ${s ? s.sandbox ? "[✓]" : "[ ]" : "[?]"} sandbox`}</text></box>
+            }}>
+              {home ? <text fg={c.subdued}>○ </text> : null}
+              <text fg={home ? c.default : s?.sandbox ? c.success : c.subdued}>
+                {home ? sandboxLabel : ` ${s ? s.sandbox ? "[✓]" : "[ ]" : "[?]"} sandbox`}
+              </text>
+            </box>
           </box>
         )
       },

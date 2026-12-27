@@ -98,20 +98,23 @@ export async function installSandbox(ctx: Context, blocked: (id: string, tool: s
   })
 
   const configure = async (input: Record<string, unknown>) => {
-    const sessionID = String(input.sessionID)
-    const { id, directory } = await root(sessionID)
-    const current = policy(id)
+    const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined
+    // A home-screen preview never writes policy or reserves the next global session.
+    const { id, directory } = sessionID ? await root(sessionID) : {
+      id: "", directory: typeof input.directory === "string" ? input.directory : ctx.location.directory,
+    }
+    const current = id ? policy(id) : undefined
     const enabled = Boolean(current)
     const tools = current?.tools ?? runtimes()
     const identity = current?.identity ?? gitIdentity()
-    const confirmation = JSON.stringify({ id, directory, tools, identity, enabled })
+    const confirmation = JSON.stringify({ directory, tools, identity, enabled })
     const info = (on: boolean, details: string) => ({ enabled: on, confirmation, details })
     const box = boxes.get(id)
     const ready = process.platform === "linux" && existsSync("/usr/bin/bwrap") && !!permission.assert
     if (typeof input.enabled !== "boolean" || input.enabled === enabled) {
       return info(enabled, `${ready ? "Bubblewrap" : "需要 GNU/Linux、bwrap 和新版 OpenCode"} · ${directory}\n用户工具：${Object.keys(tools).join(", ") || "无"}\n共享 Git 提交身份：${identity.name ? `${identity.name} <${identity.email}>` : "无"}${box ? `\n交换目录：${box.exchange}` : ""}`)
     }
-    if (id !== sessionID || input.confirmation !== confirmation) throw new Error("请在根会话重新确认")
+    if (!id || id !== sessionID || input.confirmation !== confirmation) throw new Error("请在根会话重新确认")
     if (busy.has(id) || [...calls.values()].includes(id)) throw new Error("请等待工具执行结束")
     busy.add(id)
     try {

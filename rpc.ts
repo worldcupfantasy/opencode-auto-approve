@@ -181,7 +181,7 @@ export const AutoApprove = Rpc.define({
   id: "auto-approve",
   methods: {
     sandbox: {
-      input: { type: "object", properties: { sessionID: { type: "string" }, enabled: { type: "boolean" }, confirmation: { type: "string" } }, required: ["sessionID"], additionalProperties: false } as ObjectSchema,
+      input: { type: "object", properties: { sessionID: { type: "string" }, directory: { type: "string" }, enabled: { type: "boolean" }, confirmation: { type: "string" } }, additionalProperties: false } as ObjectSchema,
       output: { type: "object", properties: { enabled: { type: "boolean" }, details: { type: "string" }, confirmation: { type: "string" } }, required: ["enabled", "details", "confirmation"], additionalProperties: false } as ObjectSchema,
     },
     status: {

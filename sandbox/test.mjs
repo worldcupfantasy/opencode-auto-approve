@@ -39,7 +39,11 @@ test("session routing, permission enforcement and real bubblewrap execution", as
     } finally { await hooks["execute.after"](event) }
   }
   assert.equal(await call("shell",{}), "shell")
-  const result = await change(true)
+  const preview = await api.configure({ directory })
+  assert.equal(preview.enabled, false)
+  await assert.rejects(api.configure({directory, enabled:true, confirmation:preview.confirmation}))
+  const result = await api.configure({sessionID:"main", enabled:true, confirmation:preview.confirmation})
+  assert.equal((await api.configure({directory})).enabled,false)
   const exchange = result.details.split(" · ").at(-1)
   t.after(() => fs.rmSync(exchange, { recursive:true, force:true }))
   t.after(() => api.dispose())
