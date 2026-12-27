@@ -18,6 +18,7 @@ export type JudgeModelRef = {
 
 /** Current effective options, as returned by `status`. */
 export type StatusInfo = {
+  readonly sandbox: boolean
   readonly enabled: boolean
   /** True when the judge is not pinned and follows the session's model. */
   readonly judgeAuto: boolean
@@ -87,6 +88,7 @@ const statusInput: ObjectSchema = {
 const statusOutput: ObjectSchema = {
   type: "object",
   properties: {
+    sandbox: { type: "boolean" },
     enabled: { type: "boolean" },
     judgeAuto: { type: "boolean" },
     judge: { anyOf: [{ type: "null" }, modelRef] },
@@ -178,6 +180,10 @@ const configEvent: ObjectSchema = {
 export const AutoApprove = Rpc.define({
   id: "auto-approve",
   methods: {
+    sandbox: {
+      input: { type: "object", properties: { sessionID: { type: "string" }, enabled: { type: "boolean" }, confirmation: { type: "string" } }, required: ["sessionID"], additionalProperties: false } as ObjectSchema,
+      output: { type: "object", properties: { enabled: { type: "boolean" }, details: { type: "string" }, confirmation: { type: "string" } }, required: ["enabled", "details", "confirmation"], additionalProperties: false } as ObjectSchema,
+    },
     status: {
       input: statusInput,
       output: statusOutput,
@@ -216,6 +222,7 @@ export const AutoApprove = Rpc.define({
     },
   },
   events: {
+    blocked: { schema: { type: "object", properties: { sessionID: { type: "string" }, tool: { type: "string" } }, required: ["sessionID", "tool"] } as ObjectSchema },
     decision: { schema: decision },
     config: { schema: configEvent },
   },

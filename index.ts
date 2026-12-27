@@ -30,6 +30,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
+import { installSandbox } from "./sandbox/index.js"
 import { AutoApprove, type DecisionRecord, type JudgeModelRef, type StatusInfo } from "./rpc.js"
 
 interface ResolvedOptions {
@@ -473,7 +474,11 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
       return judge
     }
 
+    const sandbox = await installSandbox(ctx, (sessionID, tool) => {
+      void rpcRegistration.events.emit("blocked", { sessionID, tool }).catch(() => {})
+    })
     const rpcRegistration = await ctx.rpc.register(AutoApprove, {
+      sandbox: async (raw) => sandbox.configure(asObject(raw)),
       status: async (raw): Promise<StatusInfo> => {
         const input = asObject(raw)
         const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined
@@ -492,6 +497,7 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
         const judge2: JudgeModelRef | null = options.judge2 === undefined ? judge : { providerID: options.judge2.providerID, id: options.judge2.id }
         return {
           enabled: effectiveEnabled(sessionID, options),
+          sandbox: sessionID !== undefined && await sandbox.active(sessionID),
           judgeAuto: options.judge === undefined,
           judge,
           judge2,
@@ -655,6 +661,7 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
 
     return () => {
       state.clear()
+      void sandbox.dispose()
       void rpcRegistration.dispose()
       void permissionRegistration.dispose()
     }

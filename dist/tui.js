@@ -51,6 +51,7 @@ var statusInput = {
 var statusOutput = {
   type: "object",
   properties: {
+    sandbox: { type: "boolean" },
     enabled: { type: "boolean" },
     judgeAuto: { type: "boolean" },
     judge: { anyOf: [{ type: "null" }, modelRef] },
@@ -134,6 +135,10 @@ var configEvent = {
 var AutoApprove = Rpc.define({
   id: "auto-approve",
   methods: {
+    sandbox: {
+      input: { type: "object", properties: { sessionID: { type: "string" }, enabled: { type: "boolean" }, confirmation: { type: "string" } }, required: ["sessionID"], additionalProperties: false },
+      output: { type: "object", properties: { enabled: { type: "boolean" }, details: { type: "string" }, confirmation: { type: "string" } }, required: ["enabled", "details", "confirmation"], additionalProperties: false }
+    },
     status: {
       input: statusInput,
       output: statusOutput
@@ -172,6 +177,7 @@ var AutoApprove = Rpc.define({
     }
   },
   events: {
+    blocked: { schema: { type: "object", properties: { sessionID: { type: "string" }, tool: { type: "string" } }, required: ["sessionID", "tool"] } },
     decision: { schema: decision },
     config: { schema: configEvent }
   }
@@ -244,7 +250,13 @@ var tui_default = Plugin.define({
       if (current !== void 0 && decision2.sessionID !== current) return;
       showFlash(decision2);
     };
-    const unsubscribeEvents = [rpc.events.on("decision", (event) => handleDecision(event.data)), rpc.events.on("config", (event) => {
+    const unsubscribeEvents = [rpc.events.on("blocked", (event) => {
+      const data = event.data;
+      if (data.sessionID === sessionID()) context.ui.toast.show({
+        variant: "warning",
+        message: `Sandbox \u5DF2\u62E6\u622A\u672A\u9002\u914D\u5DE5\u5177\uFF1A${data.tool}`
+      });
+    }), rpc.events.on("decision", (event) => handleDecision(event.data)), rpc.events.on("config", (event) => {
       const data = event.data;
       void refreshStatus(data.sessionID);
       const current = sessionID();
@@ -278,12 +290,55 @@ var tui_default = Plugin.define({
       } catch {
       }
     };
+    let sandboxPending = false;
+    const sandbox = async (arg = "") => {
+      if (sandboxPending) return;
+      const current = sessionID();
+      const toast = (message, error = false) => context.ui.toast.show({
+        title: "Sandbox",
+        message,
+        variant: error ? "error" : "info",
+        duration: 7e3
+      });
+      if (!current) return toast("\u8BF7\u5148\u6253\u5F00\u4F1A\u8BDD", true);
+      if (!["", "status", "on", "off"].includes(arg)) return toast("/aa sandbox [on|off|status]", true);
+      sandboxPending = true;
+      try {
+        const state = asResult(await rpc.sandbox({
+          sessionID: current
+        }));
+        if (current !== sessionID()) return;
+        if (!state) throw new Error("\u6C99\u7BB1\u72B6\u6001\u4E0D\u53EF\u7528");
+        const enabled = arg === "" ? !state.enabled : arg === "on";
+        if (arg === "status" || state.enabled === enabled) return toast(`${state.enabled ? "ON" : "OFF"} \xB7 ${state.details}`);
+        const ok = await context.ui.dialog.confirm({
+          title: enabled ? "\u5F00\u542F\u5DE5\u5177\u6C99\u7BB1\uFF1F" : "\u5173\u95ED\u5DE5\u5177\u6C99\u7BB1\uFF1F",
+          message: enabled ? `${state.details}
+\u9879\u76EE\u53EF\u8BFB\u5199\uFF0C\u7F51\u7EDC\u5171\u4EAB\uFF0CHOME=/tmp\u3002\u7B2C\u4E09\u65B9\u5DE5\u5177\u3001MCP\u3001Code Mode \u548C\u5B50\u4EE3\u7406\u5C06\u88AB\u62E6\u622A\u3002\u5BBF\u4E3B\u63D2\u4EF6\u4ECD\u8FD0\u884C\u3002\u8BF7\u5148\u7ED3\u675F\u540E\u53F0\u4EFB\u52A1\u3002` : "\u540E\u7EED\u5DE5\u5177\u5C06\u6062\u590D\u5BBF\u4E3B\u673A\u6267\u884C\u3002\u6E05\u7406\u4E34\u65F6 HOME\uFF0C\u4FDD\u7559\u9879\u76EE\u548C\u4EA4\u6362\u76EE\u5F55\u3002"
+        });
+        if (!ok || current !== sessionID()) return;
+        const result = asResult(await rpc.sandbox({
+          sessionID: current,
+          enabled,
+          confirmation: state.confirmation
+        }));
+        if (!result) throw new Error("\u5207\u6362\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u4F9D\u8D56\u53CA\u8FD0\u884C\u4E2D\u7684\u4EFB\u52A1");
+        toast(result.details, result.enabled !== enabled);
+        await refreshStatus(current);
+      } catch (error) {
+        toast(String(error), true);
+      } finally {
+        sandboxPending = false;
+      }
+    };
     const runCommand = async (input) => {
       const args = input.trim();
       if (args === "") return void toggle();
       const [command, ...rest] = args.split(/\s+/);
       const argument = rest.join(" ");
       switch (command?.toLowerCase()) {
+        case "sandbox":
+          return sandbox(argument.toLowerCase());
         case "on":
           return void toggle(true);
         case "off":
@@ -350,8 +405,8 @@ var tui_default = Plugin.define({
       prepend: "prompt.footer",
       render: (input) => {
         tick();
+        setSessionID(input.sessionID);
         if (input.sessionID !== void 0) {
-          setSessionID(input.sessionID);
           const known = statusFor(input.sessionID) !== void 0;
           const now = Date.now();
           if (!known && (input.sessionID !== lastStatusSession || now - lastStatusAttempt > 4e3)) {
@@ -376,11 +431,32 @@ var tui_default = Plugin.define({
         const s = statusFor(input.sessionID);
         const enabled = s?.enabled ?? statusFor(void 0)?.enabled ?? true;
         return (() => {
-          var _el$3 = _$createElement("box"), _el$4 = _$createElement("text");
+          var _el$3 = _$createElement("box"), _el$4 = _$createElement("box"), _el$5 = _$createElement("text"), _el$6 = _$createElement("box"), _el$7 = _$createElement("text");
           _$insertNode(_el$3, _el$4);
-          _$setProp(_el$3, "onMouseDown", () => void toggle());
-          _$insert(_el$4, `${enabled ? "[\u2713]" : "[ ]"} auto-approve`);
-          _$effect((_$p) => _$setProp(_el$4, "fg", enabled ? c.success : c.default, _$p));
+          _$insertNode(_el$3, _el$6);
+          _$setProp(_el$3, "flexDirection", "row");
+          _$insertNode(_el$4, _el$5);
+          _$setProp(_el$4, "onMouseDown", () => void toggle());
+          _$insert(_el$5, `${enabled ? "[\u2713]" : "[ ]"} auto-approve`);
+          _$insertNode(_el$6, _el$7);
+          _$setProp(_el$6, "onMouseUp", (event) => {
+            if (event.button !== 0 || sandboxPending) return;
+            event.stopPropagation();
+            const current = input.sessionID;
+            setTimeout(() => {
+              if (current === sessionID()) void sandbox();
+            }, 0);
+          });
+          _$insert(_el$7, () => `  ${s ? s.sandbox ? "[\u2713]" : "[ ]" : "[?]"} sandbox`);
+          _$effect((_p$) => {
+            var _v$ = enabled ? c.success : c.default, _v$2 = s?.sandbox ? c.success : c.subdued;
+            _v$ !== _p$.e && (_p$.e = _$setProp(_el$5, "fg", _v$, _p$.e));
+            _v$2 !== _p$.t && (_p$.t = _$setProp(_el$7, "fg", _v$2, _p$.t));
+            return _p$;
+          }, {
+            e: void 0,
+            t: void 0
+          });
           return _el$3;
         })();
       }
@@ -473,53 +549,53 @@ var tui_default = Plugin.define({
       const ordered = () => items().slice().reverse();
       const c = colors();
       return (() => {
-        var _el$5 = _$createElement("box"), _el$6 = _$createElement("text");
-        _$insertNode(_el$5, _el$6);
-        _$setProp(_el$5, "flexGrow", 1);
-        _$setProp(_el$5, "flexDirection", "column");
-        _$insert(_el$6, () => short("auto-approve \xB7 \u2191\u2193/jk scroll \xB7 pgup/pgdn \xB7 r refresh \xB7 q close", width));
-        _$insert(_el$5, (() => {
+        var _el$8 = _$createElement("box"), _el$9 = _$createElement("text");
+        _$insertNode(_el$8, _el$9);
+        _$setProp(_el$8, "flexGrow", 1);
+        _$setProp(_el$8, "flexDirection", "column");
+        _$insert(_el$9, () => short("auto-approve \xB7 \u2191\u2193/jk scroll \xB7 pgup/pgdn \xB7 r refresh \xB7 q close", width));
+        _$insert(_el$8, (() => {
           var _c$ = _$memo(() => error() !== void 0);
           return () => _c$() ? (() => {
-            var _el$7 = _$createElement("text");
-            _$insert(_el$7, () => short(error() ?? "", width));
-            _$effect((_$p) => _$setProp(_el$7, "fg", c.danger, _$p));
-            return _el$7;
+            var _el$0 = _$createElement("text");
+            _$insert(_el$0, () => short(error() ?? "", width));
+            _$effect((_$p) => _$setProp(_el$0, "fg", c.danger, _$p));
+            return _el$0;
           })() : _$memo(() => items().length === 0)() ? (() => {
-            var _el$8 = _$createElement("text");
-            _$insertNode(_el$8, _$createTextNode(`no decisions recorded yet`));
-            _$effect((_$p) => _$setProp(_el$8, "fg", c.subdued, _$p));
-            return _el$8;
+            var _el$1 = _$createElement("text");
+            _$insertNode(_el$1, _$createTextNode(`no decisions recorded yet`));
+            _$effect((_$p) => _$setProp(_el$1, "fg", c.subdued, _$p));
+            return _el$1;
           })() : (() => {
-            var _el$0 = _$createElement("scrollbox");
+            var _el$11 = _$createElement("scrollbox");
             _$use((element) => {
               scrollRef = element;
-            }, _el$0);
-            _$setProp(_el$0, "flexGrow", 1);
-            _$setProp(_el$0, "scrollY", true);
-            _$setProp(_el$0, "stickyScroll", true);
-            _$setProp(_el$0, "stickyStart", "top");
-            _$insert(_el$0, () => ordered().map((entry) => (() => {
-              var _el$1 = _$createElement("box"), _el$10 = _$createElement("text");
-              _$insertNode(_el$1, _el$10);
-              _$insert(_el$10, () => row(entry));
-              _$insert(_el$1, (() => {
+            }, _el$11);
+            _$setProp(_el$11, "flexGrow", 1);
+            _$setProp(_el$11, "scrollY", true);
+            _$setProp(_el$11, "stickyScroll", true);
+            _$setProp(_el$11, "stickyStart", "top");
+            _$insert(_el$11, () => ordered().map((entry) => (() => {
+              var _el$12 = _$createElement("box"), _el$13 = _$createElement("text");
+              _$insertNode(_el$12, _el$13);
+              _$insert(_el$13, () => row(entry));
+              _$insert(_el$12, (() => {
                 var _c$2 = _$memo(() => entry.verdict === "allow");
                 return () => _c$2() ? null : (() => {
-                  var _el$11 = _$createElement("text");
-                  _$insert(_el$11, () => detail(entry));
-                  _$effect((_$p) => _$setProp(_el$11, "fg", entry.verdict === "deny" ? c.danger : c.warning, _$p));
-                  return _el$11;
+                  var _el$14 = _$createElement("text");
+                  _$insert(_el$14, () => detail(entry));
+                  _$effect((_$p) => _$setProp(_el$14, "fg", entry.verdict === "deny" ? c.danger : c.warning, _$p));
+                  return _el$14;
                 })();
               })(), null);
-              _$effect((_$p) => _$setProp(_el$10, "fg", entry.verdict === "allow" ? c.default : entry.verdict === "deny" ? c.danger : c.warning, _$p));
-              return _el$1;
+              _$effect((_$p) => _$setProp(_el$13, "fg", entry.verdict === "allow" ? c.default : entry.verdict === "deny" ? c.danger : c.warning, _$p));
+              return _el$12;
             })()));
-            return _el$0;
+            return _el$11;
           })();
         })(), null);
-        _$effect((_$p) => _$setProp(_el$6, "fg", c.subdued, _$p));
-        return _el$5;
+        _$effect((_$p) => _$setProp(_el$9, "fg", c.subdued, _$p));
+        return _el$8;
       })();
     };
     const modelOptions = () => (context.data.location?.model?.list?.() ?? []).map((model) => ({
@@ -576,16 +652,16 @@ var tui_default = Plugin.define({
       render: () => {
         if (context.ui.panel.current() === void 0) return null;
         return (() => {
-          var _el$12 = _$createElement("box"), _el$13 = _$createElement("box"), _el$14 = _$createElement("text");
-          _$insertNode(_el$12, _el$13);
-          _$setProp(_el$12, "position", "absolute");
-          _$setProp(_el$12, "top", 0);
-          _$setProp(_el$12, "right", 0);
-          _$insertNode(_el$13, _el$14);
-          _$setProp(_el$13, "onMouseDown", () => context.ui.panel.close());
-          _$insertNode(_el$14, _$createTextNode(`[\u2715 close]`));
-          _$effect((_$p) => _$setProp(_el$14, "fg", colors().danger, _$p));
-          return _el$12;
+          var _el$15 = _$createElement("box"), _el$16 = _$createElement("box"), _el$17 = _$createElement("text");
+          _$insertNode(_el$15, _el$16);
+          _$setProp(_el$15, "position", "absolute");
+          _$setProp(_el$15, "top", 0);
+          _$setProp(_el$15, "right", 0);
+          _$insertNode(_el$16, _el$17);
+          _$setProp(_el$16, "onMouseDown", () => context.ui.panel.close());
+          _$insertNode(_el$17, _$createTextNode(`[\u2715 close]`));
+          _$effect((_$p) => _$setProp(_el$17, "fg", colors().danger, _$p));
+          return _el$15;
         })();
       }
     });
@@ -602,21 +678,21 @@ var tui_default = Plugin.define({
       };
       const c = colors();
       return (() => {
-        var _el$16 = _$createElement("box"), _el$17 = _$createElement("text"), _el$19 = _$createElement("text");
-        _$insertNode(_el$16, _el$17);
-        _$insertNode(_el$16, _el$19);
-        _$insertNode(_el$17, _$createTextNode(`auto-approve`));
-        _$insert(_el$19, judge);
+        var _el$19 = _$createElement("box"), _el$20 = _$createElement("text"), _el$22 = _$createElement("text");
+        _$insertNode(_el$19, _el$20);
+        _$insertNode(_el$19, _el$22);
+        _$insertNode(_el$20, _$createTextNode(`auto-approve`));
+        _$insert(_el$22, judge);
         _$effect((_p$) => {
-          var _v$ = c.default, _v$2 = c.subdued;
-          _v$ !== _p$.e && (_p$.e = _$setProp(_el$17, "fg", _v$, _p$.e));
-          _v$2 !== _p$.t && (_p$.t = _$setProp(_el$19, "fg", _v$2, _p$.t));
+          var _v$3 = c.default, _v$4 = c.subdued;
+          _v$3 !== _p$.e && (_p$.e = _$setProp(_el$20, "fg", _v$3, _p$.e));
+          _v$4 !== _p$.t && (_p$.t = _$setProp(_el$22, "fg", _v$4, _p$.t));
           return _p$;
         }, {
           e: void 0,
           t: void 0
         });
-        return _el$16;
+        return _el$19;
       })();
     };
     const unsubscribeSidebar = context.ui.slot({

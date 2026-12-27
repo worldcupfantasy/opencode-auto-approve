@@ -111,6 +111,10 @@ export default Plugin.define({
     }
 
     const unsubscribeEvents = [
+      rpc.events.on("blocked", event => {
+        const data = event.data as { sessionID: string; tool: string }
+        if (data.sessionID === sessionID()) context.ui.toast.show({ variant: "warning", message: `Sandbox 已拦截未适配工具：${data.tool}` })
+      }),
       rpc.events.on("decision", (event) => handleDecision(event.data as unknown as DecisionRecord)),
       rpc.events.on("config", (event) => {
         const data = event.data as { enabled: boolean; sessionID?: string }
@@ -144,12 +148,40 @@ export default Plugin.define({
       }
     }
 
+    let sandboxPending = false
+    const sandbox = async (arg = "") => {
+      if (sandboxPending) return
+      const current = sessionID()
+      const toast = (message: string, error = false) => context.ui.toast.show({ title: "Sandbox", message, variant: error ? "error" : "info", duration: 7000 })
+      if (!current) return toast("请先打开会话", true)
+      if (!["", "status", "on", "off"].includes(arg)) return toast("/aa sandbox [on|off|status]", true)
+      type Reply = { enabled: boolean; details: string; confirmation: string }
+      sandboxPending = true
+      try {
+        const state = asResult<Reply>(await rpc.sandbox({ sessionID: current }))
+        if (current !== sessionID()) return
+        if (!state) throw new Error("沙箱状态不可用")
+        const enabled = arg === "" ? !state.enabled : arg === "on"
+        if (arg === "status" || state.enabled === enabled) return toast(`${state.enabled ? "ON" : "OFF"} · ${state.details}`)
+        const ok = await context.ui.dialog.confirm({ title: enabled ? "开启工具沙箱？" : "关闭工具沙箱？",
+          message: enabled ? `${state.details}\n项目可读写，网络共享，HOME=/tmp。第三方工具、MCP、Code Mode 和子代理将被拦截。宿主插件仍运行。请先结束后台任务。` : "后续工具将恢复宿主机执行。清理临时 HOME，保留项目和交换目录。" })
+        if (!ok || current !== sessionID()) return
+        const result = asResult<Reply>(await rpc.sandbox({ sessionID: current, enabled, confirmation: state.confirmation }))
+        if (!result) throw new Error("切换失败，请检查依赖及运行中的任务")
+        toast(result.details, result.enabled !== enabled)
+        await refreshStatus(current)
+      } catch (error) { toast(String(error), true) }
+      finally { sandboxPending = false }
+    }
+
     const runCommand = async (input: string): Promise<void> => {
       const args = input.trim()
       if (args === "") return void toggle()
       const [command, ...rest] = args.split(/\s+/)
       const argument = rest.join(" ")
       switch (command?.toLowerCase()) {
+        case "sandbox":
+          return sandbox(argument.toLowerCase())
         case "on":
           return void toggle(true)
         case "off":
@@ -221,8 +253,8 @@ export default Plugin.define({
       prepend: "prompt.footer",
       render: (input) => {
         tick()
+        setSessionID(input.sessionID)
         if (input.sessionID !== undefined) {
-          setSessionID(input.sessionID)
           const known = statusFor(input.sessionID) !== undefined
           const now = Date.now()
           if (!known && (input.sessionID !== lastStatusSession || now - lastStatusAttempt > 4_000)) {
@@ -246,8 +278,17 @@ export default Plugin.define({
         const s = statusFor(input.sessionID)
         const enabled = s?.enabled ?? statusFor(undefined)?.enabled ?? true
         return (
-          <box onMouseDown={() => void toggle()}>
-            <text fg={enabled ? c.success : c.default}>{`${enabled ? "[✓]" : "[ ]"} auto-approve`}</text>
+          <box flexDirection="row">
+            <box onMouseDown={() => void toggle()}><text fg={enabled ? c.success : c.default}>{`${enabled ? "[✓]" : "[ ]"} auto-approve`}</text></box>
+            <box onMouseUp={(event) => {
+              if (event.button !== 0 || sandboxPending) return
+              event.stopPropagation()
+              // Finish dispatching the release before mounting the dismissible overlay.
+              const current = input.sessionID
+              setTimeout(() => {
+                if (current === sessionID()) void sandbox()
+              }, 0)
+            }}><text fg={s?.sandbox ? c.success : c.subdued}>{`  ${s ? s.sandbox ? "[✓]" : "[ ]" : "[?]"} sandbox`}</text></box>
           </box>
         )
       },

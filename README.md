@@ -72,6 +72,16 @@ Run `/auto-approve` (aliases: `/aa`, `/approval`):
 
 Toggling and model changes take effect on the next tool call — the server re-reads its options before every gated call, no restart. Model references are validated against your model catalog.
 
+### Experimental GNU/Linux tool sandbox
+
+Use `/aa sandbox on`, `/aa sandbox status`, `/aa sandbox off`, or `/aa sandbox` to toggle in a root session. Stop background jobs first. Requires OpenCode with mutable `execute.before` and `permission.assert` (target: 2.6.7), `/usr/bin/bwrap`, Bash, system Node.js and ripgrep. Run `node --test sandbox/test.mjs` for the local integration check.
+
+The plugin redirects shell, text read, glob, grep, write, edit and basic patch operations through Bubblewrap. Question stays native. Unadapted calls, including MCP, Code Mode and new subagents, are blocked. The switch is separate from the classifier; child sessions inherit it. A per-session policy under `$XDG_STATE_HOME/opencode/aa-sandbox` survives restart. The plugin must remain active. Check status before resuming work.
+
+The project is writable at `/workspace`, including `.git`, `.env` and project configuration. Only use trusted projects and plugins: OpenCode itself, file watchers, plugin code and previously started jobs stay on the host. Network access includes local services. This is **not** full process isolation for OpenCode or anonymity. Existing messages, Git identity and project data can reveal personal information. No host SSH agent, token store, home or procfs is mounted. Some software needs procfs or absolute host paths. Remote Git authentication and signing are not proxied.
+
+`HOME=/tmp` is temporary across calls in the same server process. Explicitly switching off clears that temporary home. `/tmp/opencode` maps to a private host exchange directory shown by `status`; it remains after switching off. Crashes can leave temporary data under `/tmp/opencode`. Known nvm, pyenv, rustup and Bun layouts on the service PATH may be shared read-only after confirmation. The confirmation lists the Git name/email copied from global config. Shell background jobs, binary reads, patch moves and ambiguous patch hunks are unsupported. Output is bounded to 1 MiB per stream.
+
 ### Composer badge
 
 `prompt.footer` shows the mode: `⏵⏵ auto-approve` in the theme's bright accent when on, `auto-approve off` when off, and a temporary verdict line (`✓ shell · 1.2s` or `✗ shell — reason`) after each decision for the current session. Blocks, escalations, and fail-closed decisions also raise a toast.
