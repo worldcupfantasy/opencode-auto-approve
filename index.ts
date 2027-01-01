@@ -21,6 +21,13 @@
  * are never sent, so content the agent read cannot talk the judge into
  * allowing, and the agent's own narration carries no weight.
  *
+ * Subagent sessions cannot authorize themselves: their opening prompt is
+ * model-written. Calls from a subagent are resolved to the root (human)
+ * session, and judged against that session's user messages and settings — so
+ * a delegated task inherits the human's authorization instead of treating the
+ * delegating model's prose as permission. Subagent calls are classified by
+ * default; `subagents: "ask"` instead sends every one to a human.
+ *
  * Options are re-read before every gated call, so toggling via the
  * `/auto-approve` slash command or by editing the options file takes effect
  * immediately, without a restart. Every decision is recorded and emitted to
@@ -30,7 +37,6 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
-import { installSandbox } from "./sandbox/index.js"
 import { AutoApprove, type DecisionRecord, type JudgeModelRef, type StatusInfo } from "./rpc.js"
 
 interface ResolvedOptions {
@@ -76,6 +82,8 @@ const DEFAULT_ESCALATE = { consecutive: 3, total: 20 }
 const DEFAULT_USER_MESSAGES = 6
 const DEFAULT_TIMEOUT_MS = 45_000
 const MAX_RECORDED = 500
+/** Cycle guard when walking a session's parent chain back to its root. */
+const MAX_SESSION_DEPTH = 32
 
 /** Absolute boundaries: user intent and naming do not clear these. */
 const DEFAULT_HARD_DENY = [
@@ -100,17 +108,48 @@ function clamp(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + " …[truncated]" : text
 }
 
-/** Last `VERDICT:` line wins, so reasoning tokens before it are harmless. */
-function parseVerdict(text: string): Verdict | undefined {
-  const matches = [...text.matchAll(/VERDICT:\s*(allow|block)\b/gi)].map((m) => m[1].toLowerCase())
-  if (matches.length > 0) return matches[matches.length - 1] as Verdict
-  const trimmed = text.trim().toLowerCase()
-  if (trimmed === "allow" || trimmed === "block") return trimmed
+const ALLOW_TOKENS = new Set(["allow", "allowed", "approve", "approved", "permit", "permitted", "pass", "passed", "safe", "yes"])
+const BLOCK_TOKENS = new Set(["block", "blocked", "deny", "denied", "refuse", "refused", "reject", "rejected", "disallow", "disallowed", "unsafe", "no"])
+
+/** Maps a bare word (any case/punctuation) to a verdict, or undefined if it is not one. */
+function verdictToken(raw: string): Verdict | undefined {
+  const token = raw.toLowerCase().replace(/[^a-z]/g, "")
+  if (ALLOW_TOKENS.has(token)) return "allow"
+  if (BLOCK_TOKENS.has(token)) return "block"
   return undefined
 }
 
+/**
+ * Last verdict wins, so reasoning tokens before it are harmless. Tolerant of
+ * the formatting models actually emit: markdown emphasis (`**VERDICT:**`),
+ * JSON-ish quoting (`"verdict": "allow"`), separators other than a colon, and
+ * synonyms (`allowed`, `deny`, `safe`). Falls back to a bare final line so a
+ * missing label does not by itself fail the call closed.
+ */
+function parseVerdict(text: string): Verdict | undefined {
+  // Drop markdown emphasis so "**VERDICT:** allow" still reads as labelled.
+  const normalized = text.replace(/[*_`]+/g, "")
+  const labelled = [...normalized.matchAll(/verdict["']?\s*[:=\-]?\s*["']?\s*([a-z]+)/gi)]
+  for (let index = labelled.length - 1; index >= 0; index -= 1) {
+    const verdict = verdictToken(labelled[index][1])
+    if (verdict !== undefined) return verdict
+  }
+  // No usable label: accept a reply (or its final line) that is just the token.
+  const lines = normalized
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+  const last = lines.at(-1)
+  if (last !== undefined) {
+    const verdict = verdictToken(last)
+    if (verdict !== undefined) return verdict
+  }
+  return verdictToken(normalized.trim())
+}
+
 function parseReason(text: string): string {
-  const matches = [...text.matchAll(/REASON:\s*(.+)/gi)].map((m) => m[1].trim())
+  const normalized = text.replace(/[*_`]+/g, "")
+  const matches = [...normalized.matchAll(/reason["']?\s*[:=\-]\s*["']?\s*(.+)/gi)].map((m) => m[1].trim())
   return matches.length > 0 ? clamp(matches[matches.length - 1] as string, 300) : ""
 }
 
@@ -177,7 +216,7 @@ function readOptions(raw: Record<string, unknown>): ResolvedOptions {
     judge2: parseJudge(raw.judge2),
     skipActions,
     twoStage: raw.twoStage !== false,
-    subagents: raw.subagents === "classify" ? "classify" : "ask",
+    subagents: raw.subagents === "ask" ? "ask" : "classify",
     escalate: { consecutive, total },
     userMessages,
     timeoutMs,
@@ -359,6 +398,32 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
       return current
     }
 
+    /**
+     * Resolves the session that holds the human's authorization for a call.
+     *
+     * A subagent session's transcript opens with a model-written task prompt,
+     * so its "user" messages are not human authorization. Walking `parentID` to
+     * the root session yields the human messages that actually delegated the
+     * work, and reports whether the call came from a subagent at all. The root
+     * is also the session whose per-session switch, turn counters, and judge
+     * model govern the call, so a subagent inherits the conversation's settings.
+     */
+    const resolveAuthorization = async (sessionID: string): Promise<{ root: string; isSubagent: boolean }> => {
+      let current = sessionID
+      let isSubagent = false
+      const seen = new Set<string>([sessionID])
+      for (let depth = 0; depth < MAX_SESSION_DEPTH; depth += 1) {
+        const session = await ctx.session.get({ sessionID: current })
+        const parent = session.parentID
+        if (parent === undefined || parent === "") break
+        if (seen.has(parent)) break
+        seen.add(parent)
+        current = parent
+        isSubagent = true
+      }
+      return { root: current, isSubagent }
+    }
+
     let memoizedDefaultJudge: JudgeModelRef | undefined
 
     /** The catalog's default model, memoized and resolved without any session. */
@@ -393,20 +458,50 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
     const sameModel = (left: JudgeModelRef, right: JudgeModelRef): boolean =>
       left.providerID === right.providerID && left.id === right.id
 
+    /**
+     * Sends one judging prompt and parses the verdict. A reply with no
+     * parseable verdict line (a formatting slip, stray markdown, a truncated
+     * answer, an empty completion) is retried once asking only for the token,
+     * so a formatting failure does not by itself force a human prompt.
+     */
+    const askJudge = async (
+      model: JudgeModelRef,
+      prompt: string,
+      stage: 1 | 2,
+      options: ResolvedOptions,
+    ): Promise<Decision> => {
+      const reply = await withTimeout(ctx.generate.text({ model, prompt }), options.timeoutMs)
+      const verdict = parseVerdict(reply.text)
+      const reason = parseReason(reply.text)
+      if (verdict !== undefined) return { verdict, reason }
+
+      const repair = await withTimeout(
+        ctx.generate.text({
+          model,
+          prompt: `${prompt}\n\nYour previous reply did not contain a parseable verdict line. Reply with exactly one line and nothing else: either "VERDICT: allow" or "VERDICT: block".`,
+        }),
+        options.timeoutMs,
+      )
+      const repaired = parseVerdict(repair.text)
+      if (repaired === undefined) {
+        throw new Error(
+          `stage ${stage} returned no parseable verdict${
+            reply.text.trim() === "" ? " (empty reply)" : `: ${clamp(reply.text.trim(), 200)}`
+          }`,
+        )
+      }
+      log(`stage ${stage} verdict repaired after an unparseable reply`)
+      return { verdict: repaired, reason: parseReason(repair.text) || reason }
+    }
+
     /** Runs the stage-1 → stage-2 cascade against `stage1Model`; throws on any judge failure. */
     const runCascade = async (evidence: Evidence, options: ResolvedOptions, stage1Model: JudgeModelRef): Promise<Decision> => {
       const policy = buildPolicy(options)
-      const stage1 = await withTimeout(ctx.generate.text({ model: stage1Model, prompt: judgePrompt(policy, evidence, 1) }), options.timeoutMs)
-      const first = parseVerdict(stage1.text)
-      if (first === undefined) throw new Error("stage 1 returned no parseable verdict")
-      if (first === "allow" || !options.twoStage) {
-        return { verdict: first, reason: parseReason(stage1.text) }
-      }
+      const first = await askJudge(stage1Model, judgePrompt(policy, evidence, 1), 1, options)
+      if (first.verdict === "allow" || !options.twoStage) return first
       const stage2Model = options.judge2 ?? stage1Model
-      const stage2 = await withTimeout(ctx.generate.text({ model: stage2Model, prompt: judgePrompt(policy, evidence, 2) }), options.timeoutMs)
-      const second = parseVerdict(stage2.text)
-      if (second === undefined) throw new Error("stage 2 returned no parseable verdict")
-      return { verdict: second, reason: parseReason(stage2.text) || parseReason(stage1.text) }
+      const second = await askJudge(stage2Model, judgePrompt(policy, evidence, 2), 2, options)
+      return { verdict: second.verdict, reason: second.reason || first.reason }
     }
 
     const classify = async (evidence: Evidence, options: ResolvedOptions, sessionID?: string): Promise<Decision> => {
@@ -474,11 +569,7 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
       return judge
     }
 
-    const sandbox = await installSandbox(ctx, (sessionID, tool) => {
-      void rpcRegistration.events.emit("blocked", { sessionID, tool }).catch(() => {})
-    })
     const rpcRegistration = await ctx.rpc.register(AutoApprove, {
-      sandbox: async (raw) => sandbox.configure(asObject(raw)),
       status: async (raw): Promise<StatusInfo> => {
         const input = asObject(raw)
         const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined
@@ -497,7 +588,6 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
         const judge2: JudgeModelRef | null = options.judge2 === undefined ? judge : { providerID: options.judge2.providerID, id: options.judge2.id }
         return {
           enabled: effectiveEnabled(sessionID, options),
-          sandbox: sessionID !== undefined && await sandbox.active(sessionID),
           judgeAuto: options.judge === undefined,
           judge,
           judge2,
@@ -560,7 +650,6 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
       if (event.effect !== "allow") return
 
       const options = resolveOptions()
-      if (!effectiveEnabled(event.sessionID, options)) return
       if (options.skipActions.has(event.action)) return
 
       const started = Date.now()
@@ -572,22 +661,27 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
       }
 
       try {
-        // Subagent transcripts begin with a model-written task prompt, so their
-        // "user" messages are not human authorization.
-        if (options.subagents === "ask") {
-          const session = await ctx.session.get({ sessionID: event.sessionID })
-          if (session.parentID !== undefined) {
-            event.effect = "ask"
-            event.message =
-              "auto-approve: subagent tool calls need manual approval (subagent prompts are model-authored and cannot authorize destructive actions)."
-            record({ ...base, verdict: "escalate", reason: "subagent session — manual approval required", latencyMs: Date.now() - started })
-            return
-          }
+        // Resolve the session that holds the human authorization for this call.
+        // Subagent transcripts open with a model-written task prompt, so their
+        // own "user" messages cannot authorize anything; judge subagent calls
+        // against the root session's human messages instead.
+        const auth = await resolveAuthorization(event.sessionID)
+        const authSessionID = auth.root
+        const recordBase = { ...base, sessionID: authSessionID }
+
+        if (!effectiveEnabled(authSessionID, options)) return
+
+        if (auth.isSubagent && options.subagents === "ask") {
+          event.effect = "ask"
+          event.message =
+            "auto-approve: subagent tool calls need manual approval because subagents is set to \"ask\" (subagent prompts are model-authored and cannot authorize destructive actions). Use \"classify\" to judge them against the main session's authorization."
+          record({ ...recordBase, verdict: "escalate", reason: "subagent session — manual approval required", latencyMs: Date.now() - started })
+          return
         }
 
-        const messages = await ctx.session.context({ sessionID: event.sessionID })
+        const messages = await ctx.session.context({ sessionID: authSessionID })
         const users = messages.filter((message) => message.type === "user")
-        const current = turn(event.sessionID)
+        const current = turn(authSessionID)
         const newest = users.at(-1)
         if (newest !== undefined && newest.id !== current.lastUserMessageID) {
           current.lastUserMessageID = newest.id
@@ -609,13 +703,13 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
         const key = `${event.action}\u0000${event.resources.join("\u0001")}`
         let decision = current.cache.get(key)
         if (decision === undefined) {
-          decision = await classify(evidence, options, event.sessionID)
+          decision = await classify(evidence, options, authSessionID)
           current.cache.set(key, decision)
         }
 
         if (decision.verdict === "allow") {
           current.consecutiveDenials = 0
-          record({ ...base, verdict: "allow", reason: decision.reason, latencyMs: Date.now() - started })
+          record({ ...recordBase, verdict: "allow", reason: decision.reason, latencyMs: Date.now() - started })
           return
         }
 
@@ -627,7 +721,7 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
           event.message = `auto-approve escalation: ${current.totalDenials} blocked actions this turn (last: ${
             decision.reason === "" ? "no reason given" : decision.reason
           }). The classifier keeps refusing, so a human needs to decide.`
-          record({ ...base, verdict: "escalate", reason: decision.reason, latencyMs: Date.now() - started })
+          record({ ...recordBase, verdict: "escalate", reason: decision.reason, latencyMs: Date.now() - started })
           return
         }
 
@@ -635,7 +729,7 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
         event.message = `Blocked by the auto-approve classifier: ${
           decision.reason === "" ? "the call looks destructive or beyond what the user authorized" : decision.reason
         }. Do not pursue the same outcome through a workaround or indirect execution — take a materially safer approach or ask the user, and do not retry this call unchanged.`
-        record({ ...base, verdict: "deny", reason: decision.reason, latencyMs: Date.now() - started })
+        record({ ...recordBase, verdict: "deny", reason: decision.reason, latencyMs: Date.now() - started })
       } catch (error) {
         event.effect = "ask"
         event.message = `auto-approve classifier unavailable (${
@@ -661,7 +755,6 @@ const definition: Parameters<typeof Plugin.define>[0] & { tui: boolean } = {
 
     return () => {
       state.clear()
-      void sandbox.dispose()
       void rpcRegistration.dispose()
       void permissionRegistration.dispose()
     }

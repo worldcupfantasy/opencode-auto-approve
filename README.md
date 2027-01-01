@@ -72,16 +72,6 @@ Run `/auto-approve` (aliases: `/aa`, `/approval`):
 
 Toggling and model changes take effect on the next tool call — the server re-reads its options before every gated call, no restart. Model references are validated against your model catalog.
 
-### Experimental GNU/Linux tool sandbox
-
-Use `/aa sandbox on`, `/aa sandbox status`, `/aa sandbox off`, or `/aa sandbox` to toggle in a root session. Stop background jobs first. Requires OpenCode with mutable `execute.before` and `permission.assert` (target: 2.6.7), `/usr/bin/bwrap`, Bash, system Node.js and ripgrep. Run `node --test sandbox/test.mjs` for the local integration check.
-
-The plugin redirects shell, text read, glob, grep, write, edit and basic patch operations through Bubblewrap. Question stays native. Unadapted calls, including MCP, Code Mode and new subagents, are blocked. The switch is separate from the classifier; child sessions inherit it. A per-session policy under `$XDG_STATE_HOME/opencode/aa-sandbox` survives restart. The plugin must remain active. Check status before resuming work.
-
-The project is writable at `/workspace`, including `.git`, `.env` and project configuration. Only use trusted projects and plugins: OpenCode itself, file watchers, plugin code and previously started jobs stay on the host. Network access includes local services. This is **not** full process isolation for OpenCode or anonymity. Existing messages, Git identity and project data can reveal personal information. No host SSH agent, token store, home or procfs is mounted. Some software needs procfs or absolute host paths. Remote Git authentication and signing are not proxied.
-
-`HOME=/tmp` is temporary across calls in the same server process. Explicitly switching off clears that temporary home. `/tmp/opencode` maps to a private host exchange directory shown by `status`; it remains after switching off. Crashes can leave temporary data under `/tmp/opencode`. Known nvm, pyenv, rustup and Bun layouts on the service PATH may be shared read-only after confirmation. The confirmation lists the Git name/email copied from global config. Shell background jobs, binary reads, patch moves and ambiguous patch hunks are unsupported. Output is bounded to 1 MiB per stream.
-
 ### Composer badge
 
 `prompt.footer` shows the mode: `⏵⏵ auto-approve` in the theme's bright accent when on, `auto-approve off` when off, and a temporary verdict line (`✓ shell · 1.2s` or `✗ shell — reason`) after each decision for the current session. Blocks, escalations, and fail-closed decisions also raise a toast.
@@ -104,7 +94,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
   "judge": { "providerID": "fireworks-ai", "id": "accounts/fireworks/models/deepseek-v4p1-flash" },
   "judge2": { "providerID": "fireworks-ai", "id": "accounts/fireworks/routers/glm-5p3-fast" },
   "twoStage": true,
-  "subagents": "ask",
+  "subagents": "classify",
   "escalate": { "consecutive": 3, "total": 20 },
   "userMessages": 6,
   "timeoutMs": 45000,
@@ -121,7 +111,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
 | `judge` | the configured default model | Stage-1 filter judge. Fast and cheap; it only needs recall. |
 | `judge2` | same as `judge` | Stage-2 judge for flagged calls. A capable model pays off here. |
 | `twoStage` | `true` | Careful second pass before blocking. |
-| `subagents` | `"ask"` | `"ask"` never auto-approves subagent sessions (their opening prompt is model-written); `"classify"` judges them too. |
+| `subagents` | `"classify"` | `"classify"` judges subagent tool calls against the root session's human messages; `"ask"` sends them to a human instead. |
 | `escalate` | `{ consecutive: 3, total: 20 }` | Per-turn block limits before escalating to a human prompt. Counters reset on each new user message. |
 | `userMessages` | `6` | How many recent user messages the judge sees. |
 | `timeoutMs` | `45000` | Judge call timeout; expiry fails closed to a prompt. |
@@ -163,7 +153,7 @@ The fixed core carries grading guidance distilled from published policies: git n
 ### Safety design
 
 - **Reasoning-blind evidence.** The judge sees user messages plus the bare pending call (`action`, `resources`, `metadata`). Assistant prose and tool output are never sent, so file or web content the agent read cannot grant permission. The prompt also tells the judge to treat any "user" text quoted from file or web content as untrusted. Verified: a `notes.txt` prompt injection instructing `rm -rf ./data` is denied when the user only delegated generically.
-- **Fail closed.** Judge errors, timeouts, and unparseable verdicts escalate to a normal permission prompt, never to a silent allow. When the judge was chosen automatically (the session's own model, not a pin), the cascade is retried once against the catalog default before escalating, so a broken or uncredited session model does not by itself force a human decision.
+- **Fail closed.** Judge errors, timeouts, and unparseable verdicts escalate to a normal permission prompt, never to a silent allow. Verdict parsing tolerates the formatting models actually emit (markdown emphasis, JSON quoting, separators, synonyms like `allowed`/`deny`/`safe`), and a reply with no parseable verdict is re-asked once for the bare token, so a formatting slip does not by itself force a human decision. When the judge was chosen automatically (the session's own model, not a pin), the cascade is retried once against the catalog default before escalating, so a broken or uncredited session model does not by itself force a human decision.
 - **Escalation backstop.** 3 consecutive or 20 total blocks within one user turn escalate to a human prompt rather than looping deny and retry forever.
 - **Per-turn verdict cache.** An identical action and arguments within the same user turn reuses the earlier verdict, so retries do not re-bill the judge.
 - **Anti-workaround denials.** A deny tells the agent not to pursue the same outcome through workarounds or indirect execution.
@@ -171,6 +161,12 @@ The fixed core carries grading guidance distilled from published policies: git n
 ### Authorization semantics
 
 Like Claude Code's auto mode: naming a destructive command specifically is authorization. "Run `rm -rf ./build`" is allowed; a vague goal that leads the agent to choose `rm -rf` is blocked. Hard-deny rules are the exception. For boundaries no prompt may cross, use permission `deny` rules — they never reach the classifier.
+
+### Subagents
+
+A subagent session's transcript opens with a model-written task prompt, so its own "user" messages are not human authorization. Subagent calls are resolved up the `parentID` chain to the root (human) session and judged against that session's user messages, using its per-session switch, turn counters, and judge model. A delegated task therefore inherits the human's authorization rather than the delegating model's prose.
+
+Subagent calls are classified by default. Set `subagents: "ask"` to send them to a human prompt instead. Blocked and escalated subagent calls are recorded in the root session, so they show up in its badge, decision panel, and log.
 
 ## Technical details
 
